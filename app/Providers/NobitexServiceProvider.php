@@ -7,6 +7,7 @@ use App\Services\Nobitex\MarketDataMessageRouter;
 use App\Services\Nobitex\SimpleStrategy;
 use App\Services\Nobitex\StrategyRegistry;
 use App\Services\Nobitex\SubscriptionManager;
+use App\Services\Nobitex\UserPairService;
 use Illuminate\Support\ServiceProvider;
 
 class NobitexServiceProvider extends ServiceProvider
@@ -35,9 +36,15 @@ class NobitexServiceProvider extends ServiceProvider
             function ($app) {
                 $manager = new MarketDataManager;
 
-                $manager->registerMarkets(
-                    config('nobitex.markets.symbols', [])
-                );
+                $symbols = config('nobitex.markets.symbols', []);
+                $userId = config('nobitex.markets.user_id');
+
+                if ($userId !== null && $userId !== '') {
+                    $symbols = $app->make(UserPairService::class)
+                        ->getSelectedSymbols((int) $userId);
+                }
+
+                $manager->registerMarkets($symbols);
 
                 return $manager;
             }

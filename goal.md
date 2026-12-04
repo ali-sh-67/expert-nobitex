@@ -8,6 +8,8 @@
 ساخت یک ربات معاملاتی توسعه‌پذیر برای بازار ارزهای دیجیتال با قابلیت استفاده از استراتژی‌های مختلف.
 
 - بازار فعلی: Nobitex Spot
+- حالت فعال و هدف فاز فعلی: Snapshot. تکمیل کامل مسیر Snapshot قبل از هرگونه کار بر روی Delta الزامی است.
+- حالت Delta در حال حاضر تنها دارای زیرساخت است: SubscriptionManager، تفکیک OrderBookMode، بخشی از منطق Recovery و Offset در NobitexWebSocketClient. پیاده‌سازی کامل Delta فقط پس از تکمیل Snapshot و در صورتی که ترافیک سرور بالا برود انجام خواهد شد.
 - بدون معاملات اهرمی و تعهدی
 - پشتیبانی از چندین جفت‌ارز به‌صورت هم‌زمان
 - قابلیت افزودن بازارها و صرافی‌های دیگر در آینده
@@ -38,12 +40,14 @@
 
 - NobitexHttpClient
 - NobitexWebSocketClient
+- SubscriptionManager
 - MarketDataManager
 - MarketDataMessageRouter
 - OrderBookHandler
 - OrderBookSnapshot
 - MarketMetrics
 - OrderBookMonitor
+- OrderBookMode (enum: snapshot / delta)
 
 ### مسئولیت کلاس‌ها
 
@@ -53,6 +57,18 @@
 - دریافت پیام‌ها
 - مدیریت Heartbeat
 - مدیریت قطع اتصال و تلاش مجدد
+- نگهداری و ارسال موقعیت Recovery در حالت Delta (زیرساخت آینده)
+
+**SubscriptionManager**
+- نگهداری وضعیت مستقل هر کانال
+- نگهداری epoch، offset، recoverable و positioned
+- تشخیص تغییر epoch و نیاز به همگام‌سازی مجدد
+- پیاده‌سازی‌شده و دارای تست؛ فعلاً فقط در مسیر Delta استفاده می‌شود
+
+**OrderBookMode**
+- تفکیک حالت‌های snapshot و delta
+- حالت فعال فعلی: snapshot
+- حالت delta: فقط زیرساخت، بدون پردازش کامل
 
 **MarketDataMessageRouter**
 - تشخیص کانال پیام
@@ -76,6 +92,14 @@
 - محاسبه Spread Percentage
 - محاسبه Imbalance
 
+### سایر بخش‌های پیاده‌سازی‌شده
+
+- لایه استراتژی: `StrategyInterface`، `SimpleStrategy`، `StrategyAggregator`، `StrategyRegistry`، `Signal` و `StrategyResult`
+- مدیریت سیگنال: `SignalManager` و `MarketContext`
+- هماهنگ‌سازی جفت‌ارزها: `SyncMarketPairs` با دستور `nobitex:smp`، جداول `pairs` و `user_pairs` و زمان‌بندی روزانه
+- انتخاب جفت‌ارز کاربر: `UserPairService` و دستور `nobitex:select-pairs` با ذخیره در `user_pairs.setting` به شکل `{"pairs":[{"symbol":"BTCIRT","enabled":true}]}`. با تنظیم `NOBITEX_USER_ID`، نمادهای فعال انتخاب‌شده کاربر جایگزین `NOBITEX_MARKETS` می‌شوند. با اجرای دستور بدون نماد در ترمینال تعاملی، لیست «ارزهای من» با جست‌وجو و انتخاب چندگانه نمایش داده می‌شود و گزینه `--available` همه جفت‌ارزهای فعال را نشان می‌دهد.
+- مدل‌های مربوط به جفت‌ارز و سفارش: `Pairs`، `UserPairs`، `MarketPair`، `Strategy` و `Order`
+
 ## ۴. وضعیت فعلی اتصال WebSocket
 
 پروتکل ارتباطی نوبیتکس مبتنی بر Centrifugo است.
@@ -91,34 +115,54 @@
 - پیام دریافتی شامل bids، asks، lastTradePrice و lastUpdate است.
 - داده دریافتی در نمونه‌های بررسی‌شده OrderBook کامل بوده، نه Delta.
 - تنظیم delta:fossil فعال نشده است و فعلاً نباید فعال شود.
+- تصمیم معماری فعلی: تنها حالت Snapshot فعال است و مسیر اصلی توسعه محسوب می‌شود.
+- کد مربوط به Delta شامل SubscriptionManager و منطق recover/offset در WebSocket، زیرساخت آینده است و نباید به‌عنوان مسیر اجرایی فعلی فعال شود.
+- پیاده‌سازی کامل Delta منوط به تکمیل Snapshot و افزایش ترافیک سرور است.
 
-هر کانال باید وضعیت Recovery مستقل داشته باشد.
+در فاز آینده Delta، هر کانال باید وضعیت Recovery مستقل داشته باشد. در فاز فعلی Snapshot، اعتبار داده بر اساس Snapshot کامل و lastUpdate کنترل می‌شود.
 
-## ۵. مشکل فعلی همگام‌سازی داده
+## ۵. وضعیت همگام‌سازی داده
+
+### حالت Snapshot (فاز فعلی)
 
 در Command فعلی:
 
-1. دریافت Snapshot همه بازارها از REST
+1. اتصال WebSocket
+2. Subscribe به کانال‌ها
+3. دریافت Snapshot کامل به‌عنوان داده اصلی
+4. معتبر اعلام شدن بازار فقط پس از رسیدن Snapshot معتبر و تازه
+
+در حالت Snapshot، Command از REST برای دریافت اولیه OrderBook استفاده نمی‌کند؛ این موضوع در تست `NobitexOrderBookCommandTest` نیز تأیید شده است.
+
+هنگام قطع WebSocket:
+
+- بازارها با `suspendMarket` / `suspendAll` معلق می‌شوند و داده قبلی دیگر معتبر نیست.
+- اتصال مجدداً برقرار می‌شود.
+- Subscribe مجدد انجام می‌شود.
+- Snapshot جدید از همان کانال دریافت می‌شود.
+- Snapshot قدیمی بر اساس `lastUpdate` رد می‌شود و Snapshot جدید بازار را معتبر می‌کند.
+
+بنابراین مسیر Snapshot پایه‌ای کار می‌کند، اما موارد باقی‌مانده در این فاز عبارت‌اند از: تعریف صریح نتیجه پردازش، اعلام readiness، تست‌های integration و آزمایش پایدار چند نماد.
+
+### حالت Delta (زیرساخت آینده، غیرفعال)
+
+در کد فعلی برای Delta این ترتیب وجود دارد:
+
+1. دریافت Snapshot اولیه از REST
 2. مقداردهی اولیه MarketDataManager
 3. اتصال WebSocket
 4. Subscribe به کانال‌ها
 5. شروع دریافت پیام‌ها
 
-این ترتیب ممکن است باعث از دست رفتن تغییرات بین دریافت REST و Subscribe شود.
+این ترتیب ممکن است باعث از دست رفتن تغییرات بین دریافت REST و Subscribe شود. همچنین هنگام قطع اتصال، Recovery واقعی و دریافت Snapshot تازه در صورت شکست Recovery کامل نشده است.
 
-همچنین هنگام قطع WebSocket:
+این مسیر فعلاً نباید فعال شود و تکمیل آن به فاز بعدی موکول شده است.
 
-- MarketDataManager.invalidateAll() اجرا می‌شود.
-- اتصال مجدداً برقرار می‌شود.
-- Subscribe مجدد انجام می‌شود.
-- اما Snapshot جدید دریافت نمی‌شود.
-- Recovery واقعی Centrifugo نیز هنوز پیاده‌سازی نشده است.
+## ۶. معماری آینده برای Delta و Recovery
 
-بنابراین زیرساخت فعلی دریافت داده کار می‌کند، ولی همگام‌سازی اولیه و بازیابی پس از قطع اتصال هنوز کامل نیست.
+> این بخش مربوط به فاز آینده Delta است. در فاز فعلی Snapshot، اولویت تکمیل همین مسیر است و پیاده‌سازی کامل Recovery/Delta فعلاً انجام نمی‌شود.
 
-## ۶. معماری موردنیاز برای Recovery
-
-باید یک سازوکار مستقل برای مدیریت Subscription و همگام‌سازی اطلاعات پیاده‌سازی شود.
+در فاز آینده Delta باید یک سازوکار مستقل برای مدیریت Subscription و همگام‌سازی اطلاعات پیاده‌سازی شود.
 
 ### SubscriptionManager
 
@@ -131,6 +175,8 @@
 - مدیریت وضعیت Recovery
 - تشخیص تغییر epoch و نیاز به همگام‌سازی مجدد
 
+وضعیت: **پیاده‌سازی شده و دارای تست**. این کلاس فعلاً زیرساخت فاز Delta است و در مسیر Snapshot استفاده نمی‌شود.
+
 ### MarketDataSyncManager
 
 مسئولیت‌ها:
@@ -141,7 +187,9 @@
 - تطبیق Snapshot و پیام‌های دریافتی
 - اعلام آماده‌بودن هر بازار پس از همگام‌سازی
 
-### رفتار Recovery
+وضعیت: **پیاده‌سازی نشده**. این کلاس به فاز آینده Delta موکول شده است.
+
+### رفتار Recovery در فاز آینده Delta
 
 در اتصال مجدد:
 
@@ -165,11 +213,13 @@
 
 ## ۷. نکات مهم درباره OrderBook
 
-- initialize فعلی امکان جایگزینی اطلاعات جدید با Snapshot قدیمی را دارد؛ باید اصلاح شود.
-- پیام فاقد lastUpdate نباید بدون کنترل ترتیب وارد OrderBook شود.
-- حفظ lastUpdate هنگام invalidate می‌تواند برای جلوگیری از پذیرش داده قدیمی مفید باشد.
+- در حالت Snapshot، پیام‌ها OrderBook کامل هستند و هر Snapshot جدید باید کل وضعیت قبلی را جایگزین کند.
+- مقایسه `lastUpdate` و رد Snapshot قدیمی در `applySnapshot` پیاده‌سازی شده و دارای تست است.
+- `initialize` فعلی برای داده اولیه از REST از کنترل `lastUpdate` عبور می‌کند؛ این مورد در فاز Delta/همگام‌سازی REST باید اصلاح شود.
+- پیام فاقد `lastUpdate` نباید بدون کنترل ترتیب وارد OrderBook شود؛ این مورد هنوز به‌صورت کامل اعمال نشده است.
+- `lastUpdate` هنگام invalidate حفظ می‌شود و همین رفتار برای جلوگیری از پذیرش داده قدیمی پس از قطع اتصال استفاده می‌شود.
 - freshness و ترتیب زمانی داده دو مفهوم مستقل هستند.
-- مقایسه lastUpdate در REST و WebSocket باید پس از تأیید یکسان بودن معنای زمانی این فیلد انجام شود.
+- مقایسه `lastUpdate` در REST و WebSocket باید پس از تأیید یکسان بودن معنای زمانی این فیلد انجام شود.
 - داده نامعتبر نباید به‌عنوان داده معتبر در اختیار استراتژی قرار گیرد.
 
 ## ۸. تصمیمات معماری قطعی
@@ -181,27 +231,46 @@
 - پیام‌های عادی و Recovery از یک مسیر پردازش عبور کنند.
 - وضعیت هر نماد مستقل باشد.
 - تا زمان تکمیل همگام‌سازی، بازار برای تحلیل و تولید سیگنال معتبر محسوب نشود.
+- تکمیل Snapshot به‌عنوان اولویت اول انجام شود.
+- Delta فعلاً فقط زیرساخت است؛ نه فعال می‌شود و نه تکمیل می‌شود.
+- انتقال به Delta منوط به تکمیل کامل Snapshot و افزایش ترافیک سرور است.
 - تغییرات معماری باید با حفظ تست‌های فعلی انجام شوند.
 
 ## ۹. ترتیب ادامه توسعه
 
-1. طراحی و پیاده‌سازی SubscriptionManager
-2. اصلاح NobitexWebSocketClient برای مدیریت پاسخ Connect و Subscribe و Recovery
-3. اصلاح MarketDataMessageRouter برای پردازش یکپارچه پیام‌ها
-4. اصلاح OrderBookHandler و تعریف نتیجه پردازش پیام
-5. پیاده‌سازی MarketDataSyncManager
-6. اصلاح NobitexOrderBook Command
-7. نوشتن تست‌های Recovery، قطع اتصال، تغییر epoch، شکست Recovery و همگام‌سازی REST
-8. آزمایش اتصال پایدار با چند نماد
+### فاز فعلی: تکمیل Snapshot
+
+1. تعریف نتیجه پردازش پیام (APPLIED / STALE / INVALID) بدون وابستگی به Delta
+2. اصلاح `MarketDataMessageRouter` و `MarketDataManager` برای انتقال نتیجه پردازش
+3. اصلاح `OrderBookHandler` برای استفاده از نتیجه پردازش و کنترل کامل `lastUpdate`
+4. اعلام readiness بازارها و جلوگیری از پذیرش Snapshot قدیمی پس از reconnect
+5. اصلاح `NobitexOrderBook` Command و `OrderBookMonitor` بر اساس Snapshot readiness
+6. نوشتن تست‌های Snapshot: قطع اتصال، Snapshot قدیمی، Snapshot نامعتبر و چند نماد
+7. آزمایش اتصال پایدار با چند نماد
+
+### فاز آینده (معوق): Delta
+
+8. تکمیل و یکپارچه‌سازی `SubscriptionManager` و Recovery مبتنی بر offset
+9. پیاده‌سازی `MarketDataSyncManager`
+10. پیاده‌سازی پردازش کامل OrderBook در حالت Delta
+11. اصلاح Command برای Delta و نوشتن تست‌های Recovery، تغییر epoch و شکست Recovery
+
+این فاز فقط پس از تکمیل Snapshot و در صورت افزایش ترافیک سرور شروع خواهد شد.
 
 ## ۱۰. وضعیت فعلی پروژه و نحوه ادامه کار
 
-- معماری کلی پروژه بررسی شده است.
-- کلاس‌های اصلی زیرساخت داده بررسی شده‌اند.
-- تست‌های فعلی بخش‌های اصلی OrderBook، MarketDataManager، Router، Metrics و Strategy بررسی شده‌اند.
-- Command فعلی و WebSocket Client بررسی شده‌اند.
-- مشکل اصلی فعلی، تکمیل همگام‌سازی اولیه و Recovery است.
-- هنوز تغییرات مربوط به Recovery پیاده‌سازی نشده‌اند.
+- معماری کلی پروژه و کلاس‌های اصلی زیرساخت داده بررسی شده‌اند.
+- `SubscriptionManager` پیاده‌سازی شده و دارای تست است؛ این کلاس زیرساخت فاز Delta محسوب می‌شود.
+- بخشی از منطق Recovery و مدیریت offset/epoch در `NobitexWebSocketClient` پیاده‌سازی و تست شده است؛ این بخش نیز فعلاً در مسیر Delta قرار دارد.
+- تفکیک حالت‌ها با `OrderBookMode` انجام شده و حالت فعال، `snapshot` است.
+- مسیر Snapshot شامل دریافت Snapshot کامل، رد Snapshot قدیمی با `lastUpdate` و تعلیق بازار هنگام قطع اتصال پیاده‌سازی شده است.
+- تست‌های unit برای OrderBook، MarketDataManager، Router، Metrics، Strategy، SubscriptionManager و WebSocket وجود دارند.
+- هماهنگ‌سازی جفت‌ارزها شامل `nobitex:smp`، جداول `pairs` و `user_pairs` و زمان‌بندی روزانه اضافه شده است.
+- انتخاب جفت‌ارز کاربر با `UserPairService` و دستور `nobitex:select-pairs` پیاده‌سازی و تست شده است؛ انتخاب‌ها با فعال/غیرفعال بودن هر جفت در `user_pairs.setting` ذخیره می‌شوند و در صورت تنظیم `NOBITEX_USER_ID` در ساخت `MarketDataManager` اعمال می‌شوند. حالت تعاملی با عنوان «ارزهای من»، جست‌وجو و انتخاب چندگانه پشتیبانی می‌کند.
+- `MarketDataSyncManager` هنوز پیاده‌سازی نشده و به فاز Delta موکول شده است.
+- `OrderBookHandler` در حالت Delta هنوز پیاده‌سازی نشده و در صورت فعال‌سازی خطا می‌دهد؛ `MarketDataMessageRouter` و `MarketDataManager` نیز هنوز نتیجه پردازش ساختاریافته (APPLIED / STALE / INVALID) برنمی‌گردانند.
+- مشکل اصلی فاز فعلی، تکمیل Snapshot از نظر نتیجه پردازش، readiness، تست integration و آزمایش چند نماد است.
+- پیاده‌سازی کامل Delta، Recovery و `MarketDataSyncManager` به فاز بعدی و پس از تکمیل Snapshot یا افزایش ترافیک سرور موکول شده است.
 
 ### دستورالعمل ادامه پروژه
 
@@ -220,6 +289,8 @@
 # قرارداد ارتباطی WebSocket و SubscriptionManager
 
 ## UML Sequence Diagram
+
+> دیاگرام زیر مربوط به فاز آینده Delta است؛ فاز فعلی بر اساس Snapshot کار می‌کند و این جریان هنوز فعال نیست.
 
 ```mermaid
 sequenceDiagram

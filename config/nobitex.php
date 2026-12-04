@@ -22,6 +22,18 @@ return [
         )),
     ],
     'markets' => [
+        /*
+        |--------------------------------------------------------------------------
+        | User Selected Markets
+        |--------------------------------------------------------------------------
+        |
+        | When set, the bot reads the selected pairs of this user from the
+        | user_pairs table instead of the NOBITEX_MARKETS list below.
+        |
+        */
+
+        'user_id' => env('NOBITEX_USER_ID'),
+
         'symbols' => array_values(array_filter(
             array_map(
                 'trim',

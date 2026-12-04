@@ -9,3 +9,4 @@ readonly class MarketContext
         public ?MarketMetrics $metrics,
     ) {}
 }
+
