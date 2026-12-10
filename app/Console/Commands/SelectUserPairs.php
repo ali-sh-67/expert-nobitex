@@ -2,29 +2,31 @@
 
 namespace App\Console\Commands;
 
-use App\Models\Pairs;
+use App\Console\Prompts\MarketSelectionPrompt;
 use App\Models\User;
+use App\Services\Nobitex\MarketApiException;
+use App\Services\Nobitex\MarketCatalog;
 use App\Services\Nobitex\UserPairService;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
-use Illuminate\Support\Collection;
 use InvalidArgumentException;
-use Laravel\Prompts\MultiSearchPrompt;
 
 #[Signature('nobitex:select-pairs
-    {user : User ID or email}
-    {symbols?* : Pair symbols, for example BTCIRT ETHIRT}
+    {user? : User ID or email (defaults to NOBITEX_USER_ID)}
+    {symbols?* : Pair symbols, for example BTC-RLS ETHUSDT}
     {--add : Add the given symbols to the current selection}
     {--remove : Remove the given symbols from the current selection}
     {--enable : Enable the given selected symbols}
     {--disable : Disable the given selected symbols}
     {--list : Show the current selection}
-    {--available : Show all active pairs}')]
+    {--available : Show all active pairs}
+    {--clear : Remove all selected pairs}
+    {--refresh : Refresh the market list from Nobitex before continuing}')]
 #[Description('Select the market pairs tracked for a user')]
 class SelectUserPairs extends Command
 {
-    public function handle(UserPairService $service): int
+    public function handle(MarketCatalog $catalog, UserPairService $service): int
     {
         $user = $this->resolveUser((string) $this->argument('user'));
 
@@ -52,14 +54,35 @@ class SelectUserPairs extends Command
             return self::FAILURE;
         }
 
+        if ($this->option('refresh')) {
+            try {
+                $summary = $catalog->refresh();
+            } catch (MarketApiException $exception) {
+                $this->error($exception->getMessage());
+
+                return self::FAILURE;
+            }
+
+            $this->info("Market list refreshed: {$summary['active']} active pairs.");
+        }
+
         if ($this->option('list')) {
-            $this->renderSelection($service, $user);
+            $this->renderSelection($service, $catalog, $user);
 
             return self::SUCCESS;
         }
 
         if ($this->option('available')) {
-            $this->renderAvailablePairs();
+            $this->renderAvailablePairs($catalog);
+
+            return self::SUCCESS;
+        }
+
+        if ($this->option('clear')) {
+            $pairs = $service->replace($user->id, []);
+
+            $this->info('Selected pairs saved: '.count($pairs));
+            $this->renderSelection($service, $catalog, $user);
 
             return self::SUCCESS;
         }
@@ -68,12 +91,12 @@ class SelectUserPairs extends Command
 
         if ($isReadOnly && $symbols === []) {
             if (! $this->isInteractive()) {
-                $this->renderSelection($service, $user);
+                $this->renderSelection($service, $catalog, $user);
 
                 return self::SUCCESS;
             }
 
-            return $this->chooseInteractively($service, $user);
+            return $this->chooseInteractively($service, $catalog, $user);
         }
 
         if ($symbols === []) {
@@ -84,13 +107,13 @@ class SelectUserPairs extends Command
 
         try {
             if ($remove) {
-                $service->remove($user->id, $symbols);
+                $pairs = $service->remove($user->id, $symbols);
             } elseif ($add) {
-                $service->add($user->id, $symbols);
+                $pairs = $service->add($user->id, $symbols);
             } elseif ($enable || $disable) {
-                $service->setEnabled($user->id, $symbols, $enable);
+                $pairs = $service->setEnabled($user->id, $symbols, $enable);
             } else {
-                $service->replace($user->id, $symbols);
+                $pairs = $service->replace($user->id, $symbols);
             }
         } catch (InvalidArgumentException $exception) {
             $this->error($exception->getMessage());
@@ -98,80 +121,59 @@ class SelectUserPairs extends Command
             return self::FAILURE;
         }
 
-        $this->renderSelection($service, $user);
+        $this->info('Selected pairs saved: '.count($pairs));
+        $this->renderSelection($service, $catalog, $user);
 
         return self::SUCCESS;
     }
 
-    protected function chooseInteractively(UserPairService $service, User $user): int
-    {
-        $activePairs = Pairs::query()
-            ->where('is_active', true)
-            ->orderBy('symbol')
-            ->get();
+    protected function chooseInteractively(
+        UserPairService $service,
+        MarketCatalog $catalog,
+        User $user,
+    ): int {
+        if (! $this->option('refresh')) {
+            try {
+                if ($catalog->refreshIfStale()) {
+                    $this->info('Market list refreshed from Nobitex.');
+                }
+            } catch (MarketApiException $exception) {
+                if (! $catalog->hasActiveMarkets()) {
+                    $this->error($exception->getMessage());
+                    $this->error('No cached market list is available. Run "php artisan nobitex:smp" first.');
 
-        if ($activePairs->isEmpty()) {
+                    return self::FAILURE;
+                }
+
+                $this->warn($exception->getMessage().' Using the cached market list.');
+            }
+        }
+
+        $markets = $catalog->activeMarkets();
+
+        if ($markets === []) {
             $this->error('No active pairs found. Run "php artisan nobitex:smp" first.');
 
             return self::FAILURE;
         }
 
-        $activeSymbols = $activePairs->pluck('symbol')->all();
+        $this->renderSelection($service, $catalog, $user);
 
-        $current = array_filter(
-            $service->getPairs($user->id),
-            fn (array $pair): bool => in_array($pair['symbol'], $activeSymbols, true)
-        );
-
-        $prompt = new MultiSearchPrompt(
-            label: 'ارزهای من',
-            options: fn (string $query): array => $this->pairOptions($activePairs, $query),
-            placeholder: 'جستجوی نماد...',
-            scroll: 10,
-            required: false,
-            hint: 'با Space انتخاب یا حذف کنید و با Enter تأیید کنید.',
-        );
-
-        $prompt->values = [];
-
-        foreach ($current as $pair) {
-            $prompt->values[$pair['symbol']] = $pair['symbol'];
-        }
+        $previous = $service->getSelectedSymbols($user->id, false);
+        $selected = (new MarketSelectionPrompt($markets))->select($previous);
 
         try {
-            $selected = $prompt->prompt();
-
-            $service->replace($user->id, $selected);
+            $pairs = $service->replace($user->id, $selected);
         } catch (InvalidArgumentException $exception) {
             $this->error($exception->getMessage());
 
             return self::FAILURE;
         }
 
-        $this->renderSelection($service, $user);
+        $this->info('Selected pairs saved: '.count($pairs));
+        $this->renderSelection($service, $catalog, $user);
 
         return self::SUCCESS;
-    }
-
-    /**
-     * @param  Collection<int, Pairs>  $pairs
-     * @return array<string, string>
-     */
-    protected function pairOptions($pairs, string $query): array
-    {
-        $query = strtoupper(trim($query));
-        $options = [];
-
-        foreach ($pairs as $pair) {
-            if ($query !== '' && ! str_contains($pair->symbol, $query)) {
-                continue;
-            }
-
-            $options[$pair->symbol] = $pair->symbol
-                .($pair->is_closed ? ' (بسته)' : '');
-        }
-
-        return $options;
     }
 
     protected function isInteractive(): bool
@@ -194,6 +196,10 @@ class SelectUserPairs extends Command
         $value = trim($value);
 
         if ($value === '') {
+            $value = trim((string) config('nobitex.markets.user_id', ''));
+        }
+
+        if ($value === '') {
             return null;
         }
 
@@ -204,8 +210,11 @@ class SelectUserPairs extends Command
         return User::query()->where('email', $value)->first();
     }
 
-    protected function renderSelection(UserPairService $service, User $user): void
-    {
+    protected function renderSelection(
+        UserPairService $service,
+        MarketCatalog $catalog,
+        User $user,
+    ): void {
         $pairs = $service->getPairs($user->id);
 
         if ($pairs === []) {
@@ -214,48 +223,46 @@ class SelectUserPairs extends Command
             return;
         }
 
-        $metadata = Pairs::query()
-            ->whereIn('symbol', array_column($pairs, 'symbol'))
-            ->get()
-            ->keyBy('symbol');
+        $metadata = $catalog->marketsBySymbols(array_column($pairs, 'symbol'));
 
         $rows = array_map(function (array $pair) use ($metadata): array {
-            $info = $metadata->get($pair['symbol']);
+            $info = $metadata[$pair['symbol']] ?? null;
 
             return [
                 $pair['symbol'],
+                $info['base_symbol'] ?? '—',
+                $info['quote_symbol'] ?? '—',
                 $pair['enabled'] ? 'فعال' : 'غیرفعال',
-                $info === null ? 'نامشخص' : ((bool) $info->is_closed ? 'بسته' : 'باز'),
+                $info === null
+                    ? 'نامشخص'
+                    : (! $info['is_active'] ? 'غیرفعال' : ($info['is_closed'] ? 'بسته' : 'باز')),
             ];
         }, $pairs);
 
         $this->info('ارزهای من');
 
-        $this->table(['نماد', 'انتخاب', 'وضعیت بازار'], $rows);
+        $this->table(['نماد', 'پایه', 'مظنه', 'انتخاب', 'وضعیت بازار'], $rows);
     }
 
-    protected function renderAvailablePairs(): void
+    protected function renderAvailablePairs(MarketCatalog $catalog): void
     {
-        $pairs = Pairs::query()
-            ->where('is_active', true)
-            ->orderBy('symbol')
-            ->get();
+        $pairs = $catalog->activeMarkets();
 
-        if ($pairs->isEmpty()) {
+        if ($pairs === []) {
             $this->warn('No active pairs found. Run "php artisan nobitex:smp" first.');
 
             return;
         }
 
-        $rows = $pairs
-            ->map(fn (Pairs $pair): array => [
-                $pair->symbol,
-                $pair->is_closed ? 'بسته' : 'باز',
-            ])
-            ->all();
+        $rows = array_map(fn (array $pair): array => [
+            $pair['symbol'],
+            $pair['base_symbol'] ?? '—',
+            $pair['quote_symbol'] ?? '—',
+            $pair['is_closed'] ? 'بسته' : 'باز',
+        ], $pairs);
 
-        $this->info('همه جفت‌ارزهای فعال');
+        $this->info('همه جفت‌ارزهای فعال ('.count($rows).')');
 
-        $this->table(['نماد', 'وضعیت بازار'], $rows);
+        $this->table(['نماد', 'پایه', 'مظنه', 'وضعیت بازار'], $rows);
     }
 }

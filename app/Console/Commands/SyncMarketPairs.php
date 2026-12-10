@@ -2,75 +2,34 @@
 
 namespace App\Console\Commands;
 
-use App\Models\Pairs;
+use App\Services\Nobitex\MarketApiException;
+use App\Services\Nobitex\MarketCatalog;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
-use RuntimeException;
 
 #[Signature('nobitex:smp')]
-#[Description('sync market pairs')]
+#[Description('Sync the active Nobitex market pairs')]
 class SyncMarketPairs extends Command
 {
-    /**
-     * Execute the console command.
-     */
-    public function handle():int
+    public function handle(MarketCatalog $catalog): int
     {
         $startTime = microtime(true);
-        $response = Http::timeout(20)
-            ->retry(3, 500)
-            ->get('https://apiv2.nobitex.ir/market/stats');
 
-        $response->throw();
+        try {
+            $summary = $catalog->refresh();
+        } catch (MarketApiException $exception) {
+            $this->error($exception->getMessage());
 
-        $data = $response->json();
-
-        if (($data['status'] ?? null) !== 'ok') {
-            throw new RuntimeException('Invalid Nobitex API response.');
+            return self::FAILURE;
         }
-
-        $stats = $data['stats'] ?? null;
-
-        if (empty($stats) || !is_array($stats)) {
-            throw new \RuntimeException('Market pairs list is empty or invalid.');
-        }
-
-        $now = now();
-        $symbols = array_keys($stats);
-        $dataPairs = [];
-
-        foreach ($stats as $symbol => $option) {
-            $dataPairs[] = [
-                'symbol' => $symbol,
-                'is_closed' => $option['isClosed'],
-                'is_active' => true,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ];
-        }
-        [$deactivePairs, $upsertCount] = DB::transaction(function () use ($symbols, $dataPairs, $now) {
-        $deactivePairs = Pairs::query()
-            ->whereNotIn('symbol', $symbols)
-            ->where('is_active', true)
-            ->update(['is_active' => false, 'updated_at' => $now]);
-
-        $upsertCount = Pairs::query()
-            ->upsert(
-                $dataPairs,
-                ['symbol'],
-                ['is_active', 'is_closed', 'updated_at'],
-            );
-            return [$deactivePairs, $upsertCount];
-        });
 
         $this->info('Market pairs synchronized successfully.');
-        $this->info('Total pairs: ' . count($dataPairs));
-        $this->info('Total upsert: ' . $upsertCount);
-        $this->info('Total deactivate Pairs ' . $deactivePairs);
-        $this->info('Execution time: ' . (number_format((microtime(true) - $startTime), 2)). ' seconds');
+        $this->info('Total valid pairs: '.$summary['total']);
+        $this->info('Active pairs: '.$summary['active']);
+        $this->info('Closed pairs: '.$summary['closed']);
+        $this->info('Deactivated pairs: '.$summary['deactivated']);
+        $this->info('Execution time: '.number_format(microtime(true) - $startTime, 2).' seconds');
 
         return self::SUCCESS;
     }

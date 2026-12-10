@@ -77,7 +77,7 @@ class MarketDataManager
     {
         $symbol = strtoupper(trim($symbol));
 
-        if ($symbol === '' || ! preg_match('/^[A-Z0-9]+$/', $symbol)) {
+        if ($symbol === '' || ! preg_match('/^[A-Z0-9_-]+$/', $symbol)) {
             throw new InvalidArgumentException('Invalid market symbol.');
         }
 

@@ -5,7 +5,10 @@ namespace Tests\Unit;
 use App\Models\Pairs;
 use App\Models\User;
 use App\Models\UserPairs;
+use App\Models\UserPairSelection;
+use App\Services\Nobitex\MarketCatalog;
 use App\Services\Nobitex\UserPairService;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\Test;
@@ -23,7 +26,7 @@ class UserPairServiceTest extends TestCase
     {
         parent::setUp();
 
-        $this->service = new UserPairService;
+        $this->service = app(UserPairService::class);
         $this->user = User::factory()->create();
 
         foreach (['BTCIRT', 'ETHIRT', 'USDTIRT'] as $symbol) {
@@ -50,10 +53,13 @@ class UserPairServiceTest extends TestCase
             $this->service->getSelectedSymbols($this->user->id)
         );
 
-        $this->assertSame(
-            ['pairs' => $pairs],
-            UserPairs::query()->where('user_id', $this->user->id)->first()->setting
-        );
+        $this->assertDatabaseHas('user_pair_selections', [
+            'user_id' => $this->user->id,
+            'symbol' => 'BTCIRT',
+            'enabled' => true,
+        ]);
+
+        $this->assertDatabaseCount('user_pair_selections', 2);
     }
 
     #[Test]
@@ -92,6 +98,11 @@ class UserPairServiceTest extends TestCase
             ['BTCIRT', 'USDTIRT'],
             $this->service->getSelectedSymbols($this->user->id)
         );
+
+        $this->assertDatabaseMissing('user_pair_selections', [
+            'user_id' => $this->user->id,
+            'symbol' => 'ETHIRT',
+        ]);
     }
 
     #[Test]
@@ -109,9 +120,10 @@ class UserPairServiceTest extends TestCase
     public function it_rejects_unknown_or_inactive_pairs(): void
     {
         Pairs::query()->where('symbol', 'ETHIRT')->update(['is_active' => false]);
+        $this->app->make(MarketCatalog::class)->forgetCache();
 
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Unknown or inactive pairs: ETHIRT, DOGEIRT');
+        $this->expectExceptionMessage('Unknown or inactive pairs: DOGEIRT, ETHIRT');
 
         $this->service->replace($this->user->id, ['BTCIRT', 'ETHIRT', 'DOGEIRT']);
     }
@@ -124,10 +136,12 @@ class UserPairServiceTest extends TestCase
         $this->assertSame([
             ['symbol' => 'BTCIRT', 'enabled' => true],
         ], $pairs);
+
+        $this->assertDatabaseCount('user_pair_selections', 1);
     }
 
     #[Test]
-    public function it_supports_the_legacy_list_format(): void
+    public function it_supports_the_legacy_json_format(): void
     {
         UserPairs::query()->create([
             'user_id' => $this->user->id,
@@ -138,5 +152,26 @@ class UserPairServiceTest extends TestCase
             ['symbol' => 'BTCIRT', 'enabled' => true],
             ['symbol' => 'ETHIRT', 'enabled' => true],
         ], $this->service->getPairs($this->user->id));
+
+        $this->assertDatabaseCount('user_pair_selections', 2);
+        $this->assertDatabaseMissing('user_pairs', ['user_id' => $this->user->id]);
+    }
+
+    #[Test]
+    public function the_database_rejects_duplicate_user_selections(): void
+    {
+        UserPairSelection::query()->create([
+            'user_id' => $this->user->id,
+            'symbol' => 'BTCIRT',
+            'enabled' => true,
+        ]);
+
+        $this->expectException(QueryException::class);
+
+        UserPairSelection::query()->create([
+            'user_id' => $this->user->id,
+            'symbol' => 'BTCIRT',
+            'enabled' => true,
+        ]);
     }
 }

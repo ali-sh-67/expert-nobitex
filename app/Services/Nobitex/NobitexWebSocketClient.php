@@ -58,7 +58,7 @@ class NobitexWebSocketClient
             if (
                 ! is_string($channel) ||
                 preg_match(
-                    '/^public:orderbook-([A-Z0-9]+)$/D',
+                    '/^public:orderbook-([A-Z0-9_-]+)$/D',
                     $channel,
                     $matches
                 ) !== 1
@@ -545,7 +545,7 @@ class NobitexWebSocketClient
         // فقط پس از Recovery موفق و پردازش تمام Publicationها
         if ($recoveryAccepted && $publicationsProcessed) {
             if (preg_match(
-                '/^public:orderbook-([A-Z0-9]+)$/',
+                '/^public:orderbook-([A-Z0-9_-]+)$/',
                 $channel,
                 $matches
             )) {
@@ -576,7 +576,7 @@ class NobitexWebSocketClient
             return false;
         }
 
-        if (! preg_match('/^public:orderbook-([A-Z0-9]+)$/', $channel, $matches)) {
+        if (! preg_match('/^public:orderbook-([A-Z0-9_-]+)$/', $channel, $matches)) {
             Log::warning('Invalid orderbook channel.', ['channel' => $channel]);
 
             return false;

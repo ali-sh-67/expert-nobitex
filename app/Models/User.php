@@ -7,6 +7,7 @@ use Database\Factories\UserFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
@@ -21,6 +22,14 @@ class User extends Authenticatable
     public function userPairs(): HasOne
     {
         return $this->hasOne(UserPairs::class, 'user_id');
+    }
+
+    /**
+     * @return HasMany<UserPairSelection, User>
+     */
+    public function selectedPairs(): HasMany
+    {
+        return $this->hasMany(UserPairSelection::class, 'user_id');
     }
 
     /**

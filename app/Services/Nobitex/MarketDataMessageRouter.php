@@ -21,7 +21,7 @@ class MarketDataMessageRouter
         if (
             ! is_string($channel) ||
             ! preg_match(
-                '/^public:orderbook-([A-Z0-9]+)$/',
+                '/^public:orderbook-([A-Z0-9_-]+)$/',
                 $channel,
                 $matches
             )

@@ -24,11 +24,26 @@ return [
     'markets' => [
         /*
         |--------------------------------------------------------------------------
+        | Nobitex Market API
+        |--------------------------------------------------------------------------
+        |
+        | The market catalog is refreshed from this endpoint. The cached list is
+        | reused for this many seconds before the terminal selector asks the API
+        | for a fresh copy again.
+        |
+        */
+
+        'api_url' => env('NOBITEX_MARKETS_API_URL', 'https://apiv2.nobitex.ir'),
+        'http_timeout' => (int) env('NOBITEX_MARKETS_HTTP_TIMEOUT', 20),
+        'cache_ttl' => (int) env('NOBITEX_MARKETS_CACHE_TTL', 21600),
+
+        /*
+        |--------------------------------------------------------------------------
         | User Selected Markets
         |--------------------------------------------------------------------------
         |
         | When set, the bot reads the selected pairs of this user from the
-        | user_pairs table instead of the NOBITEX_MARKETS list below.
+        | user_pair_selections table instead of the NOBITEX_MARKETS list below.
         |
         */
 

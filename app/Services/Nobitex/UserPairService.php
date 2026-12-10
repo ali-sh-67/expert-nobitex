@@ -2,12 +2,24 @@
 
 namespace App\Services\Nobitex;
 
-use App\Models\Pairs;
 use App\Models\UserPairs;
+use App\Models\UserPairSelection;
+use App\Support\MarketSymbol;
+use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
+/**
+ * Manages the markets selected by a user.
+ *
+ * All entry points (terminal, web and Telegram) use this service, so the
+ * selection rules, validation and duplicate prevention live in one place.
+ */
 class UserPairService
 {
+    public function __construct(
+        private readonly MarketCatalog $catalog,
+    ) {}
+
     /**
      * لیست جفت‌ارزهای انتخاب‌شده کاربر را برمی‌گرداند.
      *
@@ -15,33 +27,17 @@ class UserPairService
      */
     public function getPairs(int $userId): array
     {
-        $record = UserPairs::query()
+        $this->importLegacySelection($userId);
+
+        return UserPairSelection::query()
             ->where('user_id', $userId)
-            ->orderBy('id')
-            ->first();
-
-        if ($record === null) {
-            return [];
-        }
-
-        $pairs = $record->setting['pairs'] ?? [];
-
-        if (! is_array($pairs)) {
-            return [];
-        }
-
-        // پشتیبانی از قالب قدیمی: ["BTCIRT", "ETHIRT"]
-        if (array_is_list($pairs) && isset($pairs[0]) && is_string($pairs[0])) {
-            $pairs = array_map(
-                fn (string $symbol): array => [
-                    'symbol' => $symbol,
-                    'enabled' => true,
-                ],
-                $pairs
-            );
-        }
-
-        return $this->normalizeStoredPairs($pairs);
+            ->orderBy('symbol')
+            ->get()
+            ->map(fn (UserPairSelection $selection): array => [
+                'symbol' => $selection->symbol,
+                'enabled' => (bool) $selection->enabled,
+            ])
+            ->all();
     }
 
     /**
@@ -111,6 +107,8 @@ class UserPairService
             ];
         }
 
+        usort($pairs, fn (array $left, array $right): int => strcmp($left['symbol'], $right['symbol']));
+
         $this->store($userId, $pairs);
 
         return $pairs;
@@ -172,14 +170,73 @@ class UserPairService
      */
     protected function store(int $userId, array $pairs): void
     {
-        UserPairs::query()->updateOrCreate(
-            ['user_id' => $userId],
-            [
-                'setting' => [
-                    'pairs' => array_values($pairs),
+        $now = now();
+
+        DB::transaction(function () use ($userId, $pairs, $now): void {
+            UserPairSelection::query()
+                ->where('user_id', $userId)
+                ->delete();
+
+            if ($pairs !== []) {
+                UserPairSelection::query()->insert(array_map(
+                    fn (array $pair): array => [
+                        'user_id' => $userId,
+                        'symbol' => $pair['symbol'],
+                        'enabled' => $pair['enabled'],
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ],
+                    $pairs
+                ));
+            }
+
+            // The old JSON storage is only kept for data migration. Delete it
+            // after the normalized selection is written so it can never
+            // resurrect a removed selection later.
+            UserPairs::query()
+                ->where('user_id', $userId)
+                ->delete();
+        });
+    }
+
+    /**
+     * Import a selection stored by an older version of the application.
+     */
+    protected function importLegacySelection(int $userId): void
+    {
+        if (UserPairSelection::query()->where('user_id', $userId)->exists()) {
+            return;
+        }
+
+        $record = UserPairs::query()
+            ->where('user_id', $userId)
+            ->orderBy('id')
+            ->first();
+
+        if ($record === null) {
+            return;
+        }
+
+        $pairs = $record->setting['pairs'] ?? [];
+
+        if (! is_array($pairs)) {
+            $record->delete();
+
+            return;
+        }
+
+        // پشتیبانی از قالب قدیمی: ["BTCIRT", "ETHIRT"]
+        if (array_is_list($pairs) && isset($pairs[0]) && is_string($pairs[0])) {
+            $pairs = array_map(
+                fn (string $symbol): array => [
+                    'symbol' => $symbol,
+                    'enabled' => true,
                 ],
-            ]
-        );
+                $pairs
+            );
+        }
+
+        $this->store($userId, $this->normalizeStoredPairs($pairs));
     }
 
     /**
@@ -210,6 +267,8 @@ class UserPairService
             ];
         }
 
+        usort($normalized, fn (array $left, array $right): int => strcmp($left['symbol'], $right['symbol']));
+
         return $normalized;
     }
 
@@ -225,11 +284,7 @@ class UserPairService
             return [];
         }
 
-        $active = Pairs::query()
-            ->whereIn('symbol', $symbols)
-            ->where('is_active', true)
-            ->pluck('symbol')
-            ->all();
+        $active = $this->catalog->activeSymbols();
 
         $missing = array_values(array_diff($symbols, $active));
 
@@ -256,24 +311,21 @@ class UserPairService
 
             if ($symbol === null) {
                 throw new InvalidArgumentException(
-                    'Invalid pair symbol. Use symbols like BTCIRT or ETHIRT.'
+                    'Invalid pair symbol. Use symbols like BTC-RLS or ETHUSDT.'
                 );
             }
 
             $normalized[] = $symbol;
         }
 
-        return array_values(array_unique($normalized));
+        $normalized = array_values(array_unique($normalized));
+        sort($normalized);
+
+        return $normalized;
     }
 
     protected function normalizeSymbol(string $symbol): ?string
     {
-        $symbol = strtoupper(trim($symbol));
-
-        if ($symbol === '' || ! preg_match('/^[A-Z0-9]+$/', $symbol)) {
-            return null;
-        }
-
-        return $symbol;
+        return MarketSymbol::normalize($symbol);
     }
 }
