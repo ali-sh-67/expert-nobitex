@@ -32,13 +32,20 @@ class Order extends Model
         'fee' => 'decimal:8',
     ];
 
-    public function marketPair(): BelongsTo
-    {
-        return $this->belongsTo(MarketPair::class);
-    }
+    /**
+ * @return BelongsTo<MarketPair, $this>
+ */
+public function marketPair(): BelongsTo
+{
+    return $this->belongsTo(MarketPair::class);
+}
 
-    public function strategy(): BelongsTo
-    {
-        return $this->belongsTo(Strategy::class);
-    }
+/**
+ * @return BelongsTo<Strategy, $this>
+ */
+public function strategy(): BelongsTo
+{
+    return $this->belongsTo(Strategy::class);
+}
+  
 }

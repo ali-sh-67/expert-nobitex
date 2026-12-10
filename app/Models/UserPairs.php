@@ -12,13 +12,16 @@ class UserPairs extends Model
         'setting',
     ];
 
+    #[\Override]
     protected function casts(): array
     {
         return [
             'setting' => 'array',
         ];
     }
-
+    /**
+     * @return BelongsTo<User,UserPairs>
+     */
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);

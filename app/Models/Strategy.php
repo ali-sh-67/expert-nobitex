@@ -22,12 +22,16 @@ class Strategy extends Model
         'is_active' => 'boolean',
         'allocated_capital' => 'decimal:4',
     ];
-
+    /**
+     * @return BelongsTo<MarketPair,Strategy>
+     */
     public function marketPair(): BelongsTo
     {
         return $this->belongsTo(MarketPair::class);
     }
-
+    /**
+     * @return HasMany<Order,Strategy>
+     */
     public function orders(): HasMany
     {
         return $this->hasMany(Order::class);

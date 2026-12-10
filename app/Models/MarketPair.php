@@ -17,18 +17,22 @@ class MarketPair extends Model
         'last_price',
     ];
 
-    protected $casts = [
+    protected $casts= [
         'is_active' => 'boolean',
         'min_amount' => 'decimal:8',
         'tick_size' => 'decimal:8',
         'last_price' => 'decimal:8',
     ];
-
+    /**
+     * @return HasMany<Order,MarketPair>
+     */
     public function orders(): HasMany
     {
-        return $this->hasMany(Order::class);
+       return $this->hasMany(Order::class);
     }
-
+    /**
+     * @return HasMany<Strategy,MarketPair>
+     */
     public function strategies(): HasMany
     {
         return $this->hasMany(Strategy::class);
