@@ -44,13 +44,13 @@ class MarketSelectionPrompt
     public function select(array $selectedSymbols): array
     {
         $prompt = new MarketMultiSelectPrompt(
-            label: 'ارزهای من',
+            label: 'My Selected Pairs',
             options: fn (string $query): array => $this->filter($query),
-            placeholder: 'جستجوی نماد، مثلاً BTC یا USDT...',
+            placeholder: 'Search symbols, e.g. BTC or USDT...',
             scroll: 12,
             required: false,
-            hint: 'Space: انتخاب/لغو • Enter: تأیید • Ctrl+G: انتخاب همه • Ctrl+X: لغو همه',
-            info: fn (): string => count($this->options).' بازار فعال',
+            hint: 'Space: Toggle selection | Enter: Confirm | Ctrl+G: Select all | Ctrl+X: Clear all',
+            info: fn (): string => count($this->options).' active markets',
         );
 
         $prompt->values = array_intersect_key(

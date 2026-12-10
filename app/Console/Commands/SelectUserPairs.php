@@ -232,16 +232,19 @@ class SelectUserPairs extends Command
                 $pair['symbol'],
                 $info['base_symbol'] ?? '—',
                 $info['quote_symbol'] ?? '—',
-                $pair['enabled'] ? 'فعال' : 'غیرفعال',
+                $pair['enabled'] ? 'Enabled' : 'Disabled',
                 $info === null
-                    ? 'نامشخص'
-                    : (! $info['is_active'] ? 'غیرفعال' : ($info['is_closed'] ? 'بسته' : 'باز')),
+                    ? 'Unknown'
+                    : (! $info['is_active'] ? 'Inactive' : ($info['is_closed'] ? 'Closed' : 'Open')),
             ];
         }, $pairs);
 
-        $this->info('ارزهای من');
+        $this->info('My Selected Pairs');
 
-        $this->table(['نماد', 'پایه', 'مظنه', 'انتخاب', 'وضعیت بازار'], $rows);
+        $this->table(
+            ['Symbol', 'Base', 'Quote', 'Selection', 'Market Status'],
+            $rows
+        );
     }
 
     protected function renderAvailablePairs(MarketCatalog $catalog): void
@@ -258,11 +261,14 @@ class SelectUserPairs extends Command
             $pair['symbol'],
             $pair['base_symbol'] ?? '—',
             $pair['quote_symbol'] ?? '—',
-            $pair['is_closed'] ? 'بسته' : 'باز',
+            $pair['is_closed'] ? 'Closed' : 'Open',
         ], $pairs);
 
-        $this->info('همه جفت‌ارزهای فعال ('.count($rows).')');
+        $this->info('All Active Trading Pairs ('.count($rows).')');
 
-        $this->table(['نماد', 'پایه', 'مظنه', 'وضعیت بازار'], $rows);
+        $this->table(
+            ['Symbol', 'Base', 'Quote', 'Market Status'],
+            $rows
+        );
     }
 }
