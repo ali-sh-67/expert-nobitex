@@ -3,7 +3,9 @@
 namespace App\Services\Nobitex;
 
 use App\Enums\OrderBookMode;
+use App\Support\MarketSymbol;
 use Illuminate\Support\Facades\Log;
+use InvalidArgumentException;
 use RuntimeException;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Http\Client;
@@ -44,7 +46,19 @@ class NobitexWebSocketClient
         return min(30, 2 ** min($attempt, 5));
     }
 
-    public function run(array $channels): void
+    /**
+     * Run the WebSocket loop for the given channels.
+     *
+     * When a symbols provider is given, it is consulted on every
+     * connection attempt, so markets selected or enabled by the user are
+     * loaded again after a reconnection: newly selected markets are
+     * registered and subscribed, and markets that are no longer selected
+     * or enabled are not subscribed again.
+     *
+     * @param  array<int, mixed>  $channels
+     * @param  null|callable(): array<int, mixed>  $symbolsProvider
+     */
+    public function run(array $channels, ?callable $symbolsProvider = null): void
     {
         if (empty($channels)) {
             throw new RuntimeException(
@@ -81,7 +95,17 @@ class NobitexWebSocketClient
 
         $channels = array_values($validatedChannels);
 
+        $staticSymbols = array_map(
+            fn (string $channel): string => preg_replace(
+                '/^public:orderbook-/',
+                '',
+                $channel
+            ),
+            $channels
+        );
+
         $attempt = 0;
+        $firstAttempt = true;
 
         while (true) {
             $sessionStartedAt = null;
@@ -91,14 +115,31 @@ class NobitexWebSocketClient
 
                 $this->requestId = 2;
                 $this->pendingSubscriptions = [];
+                $this->subscriptionManager->markAllDisconnected();
+
+                $attemptChannels = $symbolsProvider !== null
+                    ? $this->prepareDesiredMarkets($symbolsProvider())
+                    : $this->prepareDesiredMarkets($staticSymbols);
+
+                if ($attemptChannels === []) {
+                    throw new RuntimeException(
+                        'No valid market channels provided.'
+                    );
+                }
 
                 $this->connect();
                 echo "Connected.\n";
 
-                foreach ($channels as $channel) {
-                    $this->subscribe($channel);
+                $report = $this->restoreSubscriptions();
+
+                foreach ($report['subscribed'] as $channel) {
                     echo "Subscribed: {$channel}\n";
                 }
+
+                foreach ($report['failed'] as $channel => $error) {
+                    echo "Subscription failed: {$channel} ({$error})\n";
+                }
+
                 $sessionStartedAt = microtime(true);
                 echo "Listening...\n";
 
@@ -108,12 +149,20 @@ class NobitexWebSocketClient
 
             } catch (Throwable $e) {
 
+                if (
+                    $firstAttempt
+                    && $e->getMessage() === 'No valid market channels provided.'
+                ) {
+                    throw $e;
+                }
+
                 Log::error('Nobitex WebSocket error', [
                     'message' => $e->getMessage(),
                 ]);
 
                 echo "Error: {$e->getMessage()}\n";
             }
+            $firstAttempt = false;
             // تشخیص پایداری
             if ($this->shouldResetReconnectAttempts(
                 $sessionStartedAt,
@@ -126,6 +175,8 @@ class NobitexWebSocketClient
 
             $this->close();
 
+            $this->subscriptionManager->markAllDisconnected();
+
             $attempt++;
 
             $delay = $this->calculateReconnectDelay($attempt);
@@ -134,6 +185,156 @@ class NobitexWebSocketClient
 
             Coroutine::sleep($delay);
         }
+    }
+
+    /**
+     * Apply a new desired market set to the live connection.
+     *
+     * Newly selected markets are registered with the market data manager
+     * and subscribed. Markets that are no longer selected or enabled are
+     * unsubscribed, forgotten and unregistered. Invalid symbols are
+     * skipped, duplicates are sent only once, and a failure for one
+     * market does not abort the others.
+     *
+     * @param  array<int, mixed>  $symbols
+     * @return array<string, mixed>
+     */
+    public function syncSubscriptions(array $symbols): array
+    {
+        $invalid = [];
+        $validSymbols = $this->normalizeSymbolList($symbols, $invalid);
+
+        $currentSymbols = $this->marketDataManager->symbols();
+
+        $registered = array_values(array_diff($validSymbols, $currentSymbols));
+
+        foreach ($registered as $symbol) {
+            $this->marketDataManager->registerMarket($symbol);
+        }
+
+        $unregistered = array_values(array_diff($currentSymbols, $validSymbols));
+
+        $report = $this->subscriptionManager->reconcileDesiredSymbols(
+            $validSymbols,
+            fn (string $channel) => $this->subscribe($channel),
+            fn (string $channel) => $this->unsubscribe($channel),
+        );
+
+        foreach ($unregistered as $symbol) {
+            $this->marketDataManager->unregisterMarket($symbol);
+        }
+
+        foreach ($report['failed'] as $channel => $error) {
+            Log::warning('Nobitex subscription failed', [
+                'channel' => $channel,
+                'error' => $error,
+            ]);
+        }
+
+        foreach ($report['unsubscribe_failed'] as $channel => $error) {
+            Log::warning('Nobitex unsubscribe failed', [
+                'channel' => $channel,
+                'error' => $error,
+            ]);
+        }
+
+        $report['registered'] = $registered;
+        $report['unregistered'] = $unregistered;
+        $report['invalid'] = $invalid;
+
+        return $report;
+    }
+
+    /**
+     * Re-subscribe every desired market on the current connection.
+     *
+     * @return array<string, mixed>
+     */
+    public function restoreSubscriptions(): array
+    {
+        // Pending requests belong to the previous connection and can
+        // never be answered on this one; discard them so channels can be
+        // subscribed again instead of being seen as duplicates.
+        $this->pendingSubscriptions = [];
+        $this->subscriptionManager->markAllDisconnected();
+
+        $report = $this->subscriptionManager->restoreDesiredSubscriptions(
+            fn (string $channel) => $this->subscribe($channel)
+        );
+
+        foreach ($report['failed'] as $channel => $error) {
+            Log::warning('Nobitex subscription failed', [
+                'channel' => $channel,
+                'error' => $error,
+            ]);
+        }
+
+        return $report;
+    }
+
+    /**
+     * Make the given symbols the desired set before connecting.
+     *
+     * Markets that are no longer desired are unregistered locally; no
+     * unsubscribe is sent because there is no live connection in this
+     * phase. They simply will not be subscribed on the new connection.
+     *
+     * @param  array<int, mixed>  $symbols
+     * @return array<int, string>
+     */
+    protected function prepareDesiredMarkets(array $symbols): array
+    {
+        $invalid = [];
+        $validSymbols = $this->normalizeSymbolList($symbols, $invalid);
+
+        foreach ($invalid as $symbol) {
+            Log::warning('Invalid market symbol skipped', [
+                'symbol' => is_scalar($symbol) ? (string) $symbol : get_debug_type($symbol),
+            ]);
+        }
+
+        $currentSymbols = $this->marketDataManager->symbols();
+
+        foreach (array_diff($validSymbols, $currentSymbols) as $symbol) {
+            $this->marketDataManager->registerMarket($symbol);
+        }
+
+        $this->subscriptionManager->setDesiredSymbols($validSymbols);
+
+        foreach (array_diff($currentSymbols, $validSymbols) as $symbol) {
+            $this->marketDataManager->unregisterMarket($symbol);
+        }
+
+        return $this->subscriptionManager->desiredChannels();
+    }
+
+    /**
+     * @param  array<int, mixed>  $symbols
+     * @param  array<int, mixed>  $invalid
+     * @return array<int, string>
+     */
+    private function normalizeSymbolList(array $symbols, array &$invalid): array
+    {
+        $normalized = [];
+
+        foreach ($symbols as $symbol) {
+            $normalizedSymbol = is_string($symbol)
+                ? MarketSymbol::normalize($symbol)
+                : null;
+
+            if ($normalizedSymbol === null) {
+                $invalid[] = $symbol;
+
+                continue;
+            }
+
+            $normalized[$normalizedSymbol] = true;
+        }
+
+        $result = array_keys($normalized);
+        sort($result);
+
+        return $result;
     }
 
     public function connect(): void
@@ -265,6 +466,16 @@ class NobitexWebSocketClient
 
     public function subscribe(string $channel): void
     {
+        if ($this->subscriptionManager->hasActiveSubscription($channel)) {
+            return;
+        }
+
+        foreach ($this->pendingSubscriptions as $pending) {
+            if (($pending['channel'] ?? null) === $channel) {
+                return;
+            }
+        }
+
         $mode = OrderBookMode::tryFrom(
             config('nobitex.orderbook_mode', 'snapshot')
         );
@@ -306,8 +517,11 @@ class NobitexWebSocketClient
             ]);
         } catch (Throwable $e) {
             unset($this->pendingSubscriptions[$requestId]);
+            $this->subscriptionManager->markFailed($channel, $e->getMessage());
             throw $e;
         }
+
+        $this->subscriptionManager->markPending($channel);
 
         Log::info('Nobitex subscription request sent', [
             'channel' => $channel,
@@ -315,6 +529,47 @@ class NobitexWebSocketClient
             'mode' => $mode->value,
             'recovery_requested' => $recoveryPosition !== null,
             'recovery_position' => $recoveryPosition,
+        ]);
+    }
+
+    /**
+     * Ask the server to unsubscribe a channel on this connection.
+     *
+     * Local desired-state cleanup is the caller's responsibility (see
+     * SubscriptionManager::reconcileDesiredSymbols()); this method only
+     * removes any pending subscribe request and sends the unsubscribe.
+     */
+    public function unsubscribe(string $channel): void
+    {
+        if (preg_match('/^public:orderbook-([A-Z0-9_-]+)$/D', $channel) !== 1) {
+            throw new InvalidArgumentException(
+                'Invalid market channel provided.'
+            );
+        }
+
+        foreach ($this->pendingSubscriptions as $requestId => $pending) {
+            if (($pending['channel'] ?? null) === $channel) {
+                unset($this->pendingSubscriptions[$requestId]);
+            }
+        }
+
+        $requestId = $this->requestId++;
+
+        try {
+            $this->send([
+                'id' => $requestId,
+                'unsubscribe' => [
+                    'channel' => $channel,
+                ],
+            ]);
+        } catch (Throwable $e) {
+            $this->subscriptionManager->markFailed($channel, $e->getMessage());
+            throw $e;
+        }
+
+        Log::info('Nobitex unsubscribe request sent', [
+            'channel' => $channel,
+            'request_id' => $requestId,
         ]);
     }
 
@@ -436,14 +691,29 @@ class NobitexWebSocketClient
                 $this->subscriptionManager->invalidate($channel);
             }
 
-            throw new RuntimeException(
-                "Subscribe failed for {$channel}: ".json_encode($response['error'])
+            $error = json_encode($response['error']);
+
+            $this->subscriptionManager->markFailed(
+                $channel,
+                "Subscribe failed for {$channel}: {$error}"
             );
+
+            Log::warning('Nobitex subscription failed', [
+                'channel' => $channel,
+                'error' => $response['error'],
+            ]);
+
+            return;
         }
 
         $result = $response['subscribe'] ?? null;
 
         if (! is_array($result)) {
+            $this->subscriptionManager->markFailed(
+                $channel,
+                "Invalid Subscribe response for {$channel}."
+            );
+
             throw new RuntimeException(
                 "Invalid Subscribe response for {$channel}."
             );
@@ -452,6 +722,11 @@ class NobitexWebSocketClient
         $publications = $result['publications'] ?? [];
 
         if (! is_array($publications)) {
+            $this->subscriptionManager->markFailed(
+                $channel,
+                "Invalid publications in Subscribe response for {$channel}."
+            );
+
             throw new RuntimeException(
                 "Invalid publications in Subscribe response for {$channel}."
             );
@@ -459,6 +734,8 @@ class NobitexWebSocketClient
 
         // Snapshot: بدون Recovery و مدیریت Offset
         if ($mode === OrderBookMode::SNAPSHOT) {
+            $this->subscriptionManager->markSubscribed($channel);
+
             Log::info('Nobitex snapshot subscription established', [
                 'channel' => $channel,
             ]);
@@ -503,6 +780,8 @@ class NobitexWebSocketClient
             $wasRecovering,
             $recovered
         );
+
+        $this->subscriptionManager->markSubscribed($channel);
 
         Log::info('Nobitex subscription established', [
             'channel' => $channel,

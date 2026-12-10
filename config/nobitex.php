@@ -49,6 +49,16 @@ return [
 
         'user_id' => env('NOBITEX_USER_ID'),
 
+        /*
+        | How often (in seconds) the running bot reloads the selected and
+        | enabled markets and synchronizes its WebSocket subscriptions.
+        | Set to 0 to only synchronize on (re)connection.
+        */
+        'subscription_refresh_seconds' => (int) env(
+            'NOBITEX_SUBSCRIPTION_REFRESH_SECONDS',
+            30
+        ),
+
         'symbols' => array_values(array_filter(
             array_map(
                 'trim',

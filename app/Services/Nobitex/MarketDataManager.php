@@ -51,6 +51,19 @@ class MarketDataManager
         }
     }
 
+    public function unregisterMarket(string $symbol): bool
+    {
+        $symbol = $this->normalizeSymbol($symbol);
+
+        if (! isset($this->handlers[$symbol])) {
+            return false;
+        }
+
+        unset($this->handlers[$symbol]);
+
+        return true;
+    }
+
     /** @return array<string, OrderBookHandler> */
     public function all(): array
     {
